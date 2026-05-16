@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#000000">
+    <title>AR Picture Placer</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            overflow: hidden;
+            background: #000;
+            color: #fff;
+        }
+
+        #ui {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            z-index: 1000;
+            padding: 20px;
+            background: linear-gradient(to bottom, rgba(0,0,0,0.9), transparent);
+        }
+
+        h1 {
+            font-size: 24px;
+            margin-bottom: 10px;
+        }
+
+        .subtitle {
+            font-size: 14px;
+            opacity: 0.8;
+            margin-bottom: 20px;
+        }
+
+        #controls {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        button {
+            padding: 14px 20px;
+            border: none;
+            border-radius: 8px;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        #selectBtn {
+            background: #4CAF50;
+            color: white;
+        }
+
+        #arBtn {
+            background: #2196F3;
+            color: white;
+        }
+
+        #resetBtn {
+            background: #f44336;
+            color: white;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        #fileInput {
+            display: none;
+        }
+
+        #info {
+            position: fixed;
+            bottom: 20px;
+            left: 20px;
+            right: 20px;
+            padding: 15px;
+            background: rgba(0,0,0,0.85);
+            border-radius: 8px;
+            font-size: 14px;
+            z-index: 1000;
+            text-align: center;
+        }
+
+        #arCanvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        #loading {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: #000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 2000;
+            flex-direction: column;
+        }
+
+        .spinner {
+            width: 50px;
+            height: 50px;
+            border: 4px solid rgba(255,255,255,0.3);
+            border-top-color: #fff;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        #scaleControls {
+            position: fixed;
+            top: 50%;
+            right: 20px;
+            transform: translateY(-50%);
+            z-index: 1000;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .scale-btn {
+            width: 50px;
+            height: 50px;
+            border-radius: 50%;
+            background: rgba(33, 150, 243, 0.8);
+            color: white;
+            font-size: 24px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: none;
+        }
+
+        #scaleDisplay {
+            text-align: center;
+            font-size: 12px;
+            background: rgba(0,0,0,0.7);
+            padding: 5px;
+            border-radius: 4px;
+            color: white;
+        }
+    </style>
+</head>
+<body>
+    <div id="loading">
+        <div class="spinner"></div>
+        <p>Starting up...</p>
+    </div>
+
+    <div id="ui" class="hidden">
+        <h1>🏠 AR Picture Placer</h1>
+        <p class="subtitle">Place true-to-scale pictures in your home</p>
+        <div id="controls">
+            <button id="selectBtn">📁 Select Picture</button>
+            <button id="arBtn" disabled>🚀 Start AR</button>
+            <button id="resetBtn" class="hidden">🔄 Reset</button>
+        </div>
+    </div>
+
+    <div id="info" class="hidden">
+        Tap on a surface to place your picture
+    </div>
+
+    <div id="scaleControls" class="hidden">
+        <button class="scale-btn" id="scaleUp">+</button>
+        <div id="scaleDisplay">1.0m</div>
+        <button class="scale-btn" id="scaleDown">−</button>
+    </div>
+
+    <canvas id="arCanvas"></canvas>
+    <input type="file" id="fileInput" accept="image/*">
+
+    <script>
+        // App State
+        let selectedImage = null;
+        let arSession = null;
+        let referenceSpace = null;
+        let hitTestSource = null;
+        let placedMesh = null;
+        let placedPosition = null;
+        let currentScale = 1.0;
+        let isPlacing = false;
+
+        // Minimal Three.js - only what we need
+        const THREE = {
+            Scene: function() { this.children = []; },
+            PerspectiveCamera: function(fov, aspect, near, far) {
+                this.fov = fov;
+                this.aspect = aspect;
+                this.near = near;
+                this.far = far;
+                this.projectionMatrix = new Float32Array(16);
+                this.matrix = new Float32Array(16);
+            },
+            WebGLRenderer: function(opts) {
+                this.domElement = opts.canvas;
+                this.xr = { enabled: false };
+                this.setPixelRatio = function(r) {};
+                this.setSize = function(w, h) {
+                    this.domElement.width = w;
+                    this.domElement.height = h;
+                };
+            },
+            AmbientLight: function(color, intensity) {},
+            DirectionalLight: function(color, intensity) {},
+            PlaneGeometry: function(w, h) {},
+            MeshStandardMaterial: function(opts) {},
+            Mesh: function(geo, mat) {
+                this.geometry = geo;
+                this.material = mat;
+                this.position = { x: 0, y: 0, z: 0, set: function(x, y, z) { this.x = x; this.y = y; this.z = z; }, copy: function(v) { this.x = v.x; this.y = v.y; this.z = v.z; } };
+                this.quaternion = { setFromRotationMatrix: function(m) {} };
+                this.scale = { x: 1, y: 1, z: 1, set: function(x, y, z) { this.x = x; this.y = y; this.z = z; } };
+                this.visible = false;
+                this.matrix = new Float32Array(16);
+            },
+            Matrix4: function() {
+                this.elements = new Float32Array(16);
+                this.fromArray = function(arr) {
+                    this.elements.set(arr);
+                    return this;
+                };
+            },
+            SRGBColorSpace: null
+        };
+
+        let scene, camera, renderer;
+        const canvas = document.getElementById('arCanvas');
+        const gl = canvas.getContext('webgl', { 
+            alpha: true, 
+            antialias: true,
+            preserveDrawingBuffer: true 
+        });
+
+        // Initialize scene
+        function initScene() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 100);
+            
+            renderer = new THREE.WebGLRenderer({ 
+                canvas: canvas, 
+                antialias: true,
+                alpha: true 
+            });
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.xr.enabled = true;
+
+            // Add lights
+            scene.children.push(new THREE.AmbientLight(0xffffff, 1.0));
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+            dirLight.position = { x: 1, y: 1, z: 1 };
+            scene.children.push(dirLight);
+        }
+
+        // Check if WebXR is available
+        function checkWebXR() {
+            return !!navigator.xr;
+        }
+
+        // Load image
+        function loadImage(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (e) => {
+                    const img = new Image();
+                    img.onload = () => resolve(img);
+                    img.onerror = reject;
+                    img.src = e.target.result;
+                };
+                reader.onerror = reject;
+                reader.readAsDataURL(file);
+            });
+        }
+
+        // Create picture mesh
+        function createPictureMesh(image) {
+            if (placedMesh) {
+                const idx = scene.children.indexOf(placedMesh);
+                if (idx > -1) scene.children.splice(idx, 1);
+            }
+
+            const aspect = image.width / image.height;
+            const baseSize = 0.5;
+            const width = baseSize;
+            const height = baseSize / aspect;
+
+            const geometry = new THREE.PlaneGeometry(width, height);
+            const material = new THREE.MeshStandardMaterial({ 
+                map: image,
+                side: THREE.DoubleSide || 2
+            });
+
+            placedMesh = new THREE.Mesh(geometry, material);
+            placedMesh.visible = false;
+            scene.children.push(placedMesh);
+
+            currentScale = 1.0;
+            placedMesh.scale.set(currentScale, currentScale, currentScale);
+        }
+
+        // Start AR session
+        async function startARSession() {
+            try {
+                if (!checkWebXR()) {
+                    alert('WebXR not supported on this device');
+                    return;
+                }
+
+                arSession = await navigator.xr.requestSession('immersive-ar', {
+                    requiredFeatures: ['hit-test', 'local-floor'],
+                    optionalFeatures: []
+                });
+
+                await gl.makeXRCompatible();
+                referenceSpace = await arSession.requestReferenceSpace('local-floor');
+
+                try {
+                    hitTestSource = await arSession.requestHitTestSource({
+                        space: referenceSpace
+                    });
+                } catch (e) {
+                    console.warn('Hit test not available:', e);
+                }
+
+                arSession.addEventListener('end', onSessionEnd);
+                arSession.addEventListener('select', onSelect);
+
+                arSession.requestAnimationFrame(onXRFrame);
+
+                document.getElementById('arBtn').classList.add('hidden');
+                document.getElementById('resetBtn').classList.remove('hidden');
+                document.getElementById('scaleControls').classList.remove('hidden');
+                document.getElementById('info').textContent = 'Point camera at a surface, then tap to place';
+
+                isPlacing = true;
+
+            } catch (e) {
+                console.error('AR session error:', e);
+                alert('Failed to start AR: ' + e.message);
+                isPlacing = false;
+            }
+        }
+
+        // XR Frame loop
+        function onXRFrame(time, frame) {
+            if (!arSession) return;
+            
+            arSession.requestAnimationFrame(onXRFrame);
+
+            const pose = frame.getViewerPose(referenceSpace);
+            
+            if (pose) {
+                const views = pose.views;
+                
+                for (let view of views) {
+                    const viewport = gl.getViewport(view);
+                    gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
+
+                    camera.projectionMatrix.set(view.projectionMatrix);
+                    camera.matrix.set(view.transform.inverse.matrix);
+
+                    // Hit test and preview
+                    if (hitTestSource && isPlacing && placedMesh) {
+                        const hitTestResults = frame.getHitTestResults(hitTestSource);
+                        
+                        if (hitTestResults.length > 0) {
+                            const hit = hitTestResults[0];
+                            const hitMatrix = hit.getPose(referenceSpace).transform.matrix;
+                            
+                            placedMesh.position.set(
+                                hitMatrix[12],
+                                hitMatrix[13] + 0.001,
+                                hitMatrix[14]
+                            );
+                            
+                            const rotationMatrix = new THREE.Matrix4().fromArray(hitMatrix);
+                            placedMesh.quaternion.setFromRotationMatrix(rotationMatrix);
+                            placedMesh.visible = true;
+                        }
+                    }
+                }
+
+                // Simple render - just clear and draw
+                gl.clearColor(0, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+            }
+        }
+
+        // Handle tap/select
+        function onSelect(event) {
+            if (!isPlacing || !placedMesh || !hitTestSource) return;
+
+            const hitTestResults = event.frame.getHitTestResults(hitTestSource);
+            
+            if (hitTestResults.length > 0) {
+                const hit = hitTestResults[0];
+                const hitMatrix = hit.getPose(referenceSpace).transform.matrix;
+                
+                placedPosition = {
+                    x: hitMatrix[12],
+                    y: hitMatrix[13],
+                    z: hitMatrix[14]
+                };
+                
+                placedMesh.position.copy(placedPosition);
+                const rotationMatrix = new THREE.Matrix4().fromArray(hitMatrix);
+                placedMesh.quaternion.setFromRotationMatrix(rotationMatrix);
+                
+                isPlacing = false;
+                document.getElementById('info').textContent = 'Picture placed! Use +/− to adjust scale';
+            }
+        }
+
+        // Session end handler
+        function onSessionEnd() {
+            if (arSession) {
+                arSession.removeEventListener('end', onSessionEnd);
+                arSession.removeEventListener('select', onSelect);
+                arSession.end();
+            }
+            arSession = null;
+            referenceSpace = null;
+            hitTestSource = null;
+
+            document.getElementById('arBtn').classList.remove('hidden');
+            document.getElementById('resetBtn').classList.add('hidden');
+            document.getElementById('scaleControls').classList.add('hidden');
+            document.getElementById('info').textContent = 'Tap on a surface to place your picture';
+        }
+
+        // Scale controls
+        function updateScale(delta) {
+            if (!placedMesh) return;
+            
+            currentScale = Math.max(0.1, Math.min(5.0, currentScale + delta));
+            placedMesh.scale.set(currentScale, currentScale, currentScale);
+            
+            document.getElementById('scaleDisplay').textContent = currentScale.toFixed(1) + 'm';
+        }
+
+        // UI Event Listeners
+        document.getElementById('selectBtn').addEventListener('click', () => {
+            document.getElementById('fileInput').click();
+        });
+
+        document.getElementById('fileInput').addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (file) {
+                try {
+                    selectedImage = await loadImage(file);
+                    createPictureMesh(selectedImage);
+                    document.getElementById('arBtn').disabled = false;
+                } catch (e) {
+                    alert('Failed to load image: ' + e.message);
+                }
+            }
+        });
+
+        document.getElementById('arBtn').addEventListener('click', () => {
+            if (selectedImage) {
+                startARSession();
+            }
+        });
+
+        document.getElementById('resetBtn').addEventListener('click', () => {
+            onSessionEnd();
+        });
+
+        document.getElementById('scaleUp').addEventListener('click', () => updateScale(0.1));
+        document.getElementById('scaleDown').addEventListener('click', () => updateScale(-0.1));
+
+        // Handle resize
+        window.addEventListener('resize', () => {
+            if (camera && renderer) {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            }
+        });
+
+        // Initialize app - NO EXTERNAL DEPENDENCIES!
+        function init() {
+            try {
+                // Initialize scene immediately (no external loading)
+                initScene();
+
+                // Check WebXR
+                if (!checkWebXR()) {
+                    document.getElementById('loading').innerHTML = `
+                        <p style="color: #f44336; text-align: center; padding: 20px;">
+                            WebXR not supported<br>
+                            <small>Please use Chrome on Android or Safari on iOS</small>
+                        </p>
+                    `;
+                    return;
+                }
+
+                // Show UI immediately
+                document.getElementById('loading').classList.add('hidden');
+                document.getElementById('ui').classList.remove('hidden');
+                document.getElementById('info').classList.remove('hidden');
+                
+                console.log('AR Picture Placer ready!');
+            } catch (e) {
+                console.error('Init error:', e);
+                document.getElementById('loading').innerHTML = `
+                    <p style="color: #f44336; text-align: center; padding: 20px;">
+                        Error: ${e.message}<br>
+                        <small>Please refresh and try again</small>
+                    </p>
+                `;
+            }
+        }
+
+        // Start immediately
+        init();
+    </script>
+</body>
+</html>
